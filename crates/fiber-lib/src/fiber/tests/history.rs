@@ -1833,6 +1833,88 @@ fn test_history_nonzero_failure_recorded_after_amount_zero_cooldown() {
 
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_history_out_of_order_success_clears_amount_zero_failure() {
+    struct ClearMockedTime;
+    impl Drop for ClearMockedTime {
+        fn drop(&mut self) {
+            crate::clear_mocked_time();
+        }
+    }
+    let _clear_mocked_time = ClearMockedTime;
+
+    let mock = MockHistory::new();
+    let mut history = mock.history;
+    let from = gen_rand_fiber_public_key();
+    let target = gen_rand_fiber_public_key();
+    let channel_a = gen_rand_channel_outpoint();
+    let channel_b = gen_rand_channel_outpoint();
+    let (direction, _) = output_direction(from, target);
+
+    // Case 1: An earlier in-flight payment completes 5s after a newer amount-0 failure
+    // (still inside the 60s min_fail_relax_interval cooldown). Because apply_pair_result
+    // only sees completion time and clears fail_time on any success when fail_amount == 0,
+    // the cooldown is cleared immediately.
+    let t0 = 1_700_000_000_000_u64;
+    crate::set_mocked_time(t0);
+    history.apply_pair_result(channel_a.clone(), direction, 0, false, t0);
+
+    let t_early_completion = t0 + 5_000;
+    crate::set_mocked_time(t_early_completion);
+    assert_eq!(
+        history.eval_probability(from, target, &channel_a, 1_000_000, u128::MAX),
+        0.0
+    );
+
+    history.apply_pair_result(
+        channel_a.clone(),
+        direction,
+        1_000_000,
+        true,
+        t_early_completion,
+    );
+    assert_eq!(
+        history.get_result(&channel_a, direction),
+        Some(&TimedResult {
+            fail_time: 0,
+            fail_amount: 0,
+            success_time: t_early_completion,
+            success_amount: 1_000_000,
+        })
+    );
+    assert!(history.eval_probability(from, target, &channel_a, 1_000_000, u128::MAX) > 0.5);
+    assert!(history.eval_probability(from, target, &channel_a, 100_000_000, u128::MAX) > 0.5);
+
+    // Case 2: Even when an out-of-order success carries a timestamp earlier than fail_time,
+    // apply_pair_result still clears fail_time to 0 and restores probability above 0.5.
+    crate::set_mocked_time(t0);
+    history.apply_pair_result(channel_b.clone(), direction, 0, false, t0);
+    assert_eq!(
+        history.eval_probability(from, target, &channel_b, 1_000_000, u128::MAX),
+        0.0
+    );
+
+    let t_older_success = t0 - 1_000;
+    history.apply_pair_result(
+        channel_b.clone(),
+        direction,
+        1_000_000,
+        true,
+        t_older_success,
+    );
+    assert_eq!(
+        history.get_result(&channel_b, direction),
+        Some(&TimedResult {
+            fail_time: 0,
+            fail_amount: 0,
+            success_time: t_older_success,
+            success_amount: 1_000_000,
+        })
+    );
+    assert!(history.eval_probability(from, target, &channel_b, 1_000_000, u128::MAX) > 0.5);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 fn test_multihop_final_hop_errors_do_not_fail_target_node() {
     let node_a = gen_rand_fiber_public_key();
     let node_b = gen_rand_fiber_public_key();

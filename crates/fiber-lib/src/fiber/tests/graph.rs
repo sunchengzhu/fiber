@@ -750,6 +750,158 @@ fn test_graph_private_hop_hint_recovers_after_amount_zero_failure() {
 
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+fn test_graph_earlier_in_flight_attempt_success_clears_amount_zero_cooldown() {
+    use fiber_types::{
+        Attempt, AttemptStatus, Hash256, SessionRoute, SessionRouteNode, TlcErr, TlcErrorCode,
+    };
+
+    struct ClearMockedTime;
+    impl Drop for ClearMockedTime {
+        fn drop(&mut self) {
+            crate::clear_mocked_time();
+        }
+    }
+    let _clear_mocked_time = ClearMockedTime;
+
+    let mut network = MockNetworkGraph::new(3);
+    network.add_edge(1, 2, Some(1_000_000_000), Some(0));
+
+    let source = network.keys[1];
+    let hub = network.keys[2];
+    let target = network.keys[3];
+    let private_channel_outpoint = OutPoint::new(Hash256::from([0x44; 32]).into(), 0);
+    let hop_hints = vec![HopHint {
+        pubkey: hub.into(),
+        channel_outpoint: private_channel_outpoint.clone(),
+        fee_rate: 0,
+        tlc_expiry_delta: DEFAULT_TLC_EXPIRY_DELTA,
+    }];
+
+    let initial_route = network
+        .graph
+        .find_path(
+            source.into(),
+            target.into(),
+            Some(1_000_000),
+            Some(100_000),
+            None,
+            FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+            MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+            false,
+            &hop_hints,
+            &Default::default(),
+            true,
+        )
+        .expect("initial private hop hint should be routable");
+    assert_eq!(initial_route.len(), 2);
+
+    let t_before = now_timestamp_as_millis_u64();
+    let route = SessionRoute {
+        nodes: vec![
+            SessionRouteNode {
+                pubkey: source.into(),
+                amount: initial_route[0].amount_received,
+                channel_outpoint: initial_route[0].channel_outpoint.clone(),
+            },
+            SessionRouteNode {
+                pubkey: hub.into(),
+                amount: initial_route[1].amount_received,
+                channel_outpoint: initial_route[1].channel_outpoint.clone(),
+            },
+            SessionRouteNode {
+                pubkey: target.into(),
+                amount: initial_route[1].amount_received,
+                channel_outpoint: OutPoint::default(),
+            },
+        ],
+    };
+
+    let earlier_attempt = Attempt {
+        upstream_tlc_key: None,
+        id: 1,
+        hash: Hash256::from([0x01; 32]),
+        try_limit: 3,
+        tried_times: 1,
+        payment_hash: Hash256::from([0x01; 32]),
+        route,
+        route_hops: vec![],
+        session_key: [1; 32],
+        preimage: None,
+        created_at: t_before.saturating_sub(1_000),
+        last_updated_at: t_before.saturating_sub(1_000),
+        last_error: None,
+        status: AttemptStatus::Created,
+    };
+
+    let failed_attempt = Attempt {
+        id: 2,
+        hash: Hash256::from([0x02; 32]),
+        payment_hash: Hash256::from([0x02; 32]),
+        session_key: [2; 32],
+        created_at: t_before,
+        last_updated_at: t_before,
+        ..earlier_attempt.clone()
+    };
+
+    // Newer attempt fails with UnknownNextPeer on the private hop hint (amount = 0).
+    let need_retry = network.graph.record_attempt_fail_at_hop(
+        &failed_attempt,
+        TlcErr::new(TlcErrorCode::UnknownNextPeer),
+        1,
+    );
+    assert!(need_retry);
+
+    // Inside the 60s cooldown window, pathfinding skips the failed hop hint.
+    crate::set_mocked_time(t_before + 5_000);
+    let blocked = network.graph.find_path(
+        source.into(),
+        target.into(),
+        Some(1_000_000),
+        Some(100_000),
+        None,
+        FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+        MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+        false,
+        &hop_hints,
+        &Default::default(),
+        true,
+    );
+    assert!(blocked.is_err());
+
+    // Earlier in-flight attempt settles out of order while still inside the 60s cooldown.
+    // record_attempt_success records completion time without checking created_at against
+    // fail_time, so fail_time is cleared immediately and both small and large amounts route again.
+    network.graph.record_attempt_success(&earlier_attempt);
+    let t_after_success = now_timestamp_as_millis_u64();
+    assert!(t_after_success.saturating_sub(t_before) < 30_000);
+    crate::set_mocked_time(t_after_success + 5_000);
+
+    for amount in [1_000_000_u128, 100_000_000_u128] {
+        let route_after_success = network
+            .graph
+            .find_path(
+                source.into(),
+                target.into(),
+                Some(amount),
+                Some(100_000),
+                None,
+                FINAL_TLC_EXPIRY_DELTA_IN_TESTS,
+                MAX_PAYMENT_TLC_EXPIRY_LIMIT,
+                false,
+                &hop_hints,
+                &Default::default(),
+                true,
+            )
+            .expect("out-of-order completion clears amount-0 failure cooldown");
+        assert_eq!(
+            route_after_success[1].channel_outpoint,
+            private_channel_outpoint
+        );
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 fn test_graph_find_path_fee() {
     let mut network = MockNetworkGraph::new(5);
 
