@@ -1,0 +1,30 @@
+name: PR1824 Trampoline Repro
+
+on:
+  push:
+    branches:
+      - test/pr1824-trampoline-repro
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  repro:
+    name: Run relayed_tlc tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dsherret/rust-toolchain-file@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ runner.os }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Run relayed_tlc suite
+        run: |
+          RUST_BACKTRACE=1 RUST_LOG=info,fnn::fiber::channel=debug,fnn::fiber::network=debug,fnn::lsp=debug cargo nextest run --no-fail-fast --failure-output immediate -p fnn --lib --features rocksdb -E 'test(/lsp::tests::signer_isolation::relayed_tlc/)'
+        env:
+          RUST_TEST_THREADS: 2
